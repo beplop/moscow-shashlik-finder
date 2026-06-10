@@ -77,6 +77,24 @@ _session.headers.update({
     "Accept-Language": "ru-RU,ru;q=0.9",
 })
 
+# ── Известные парки (venue_id → название) ─────────────────────────────────────
+# Пополняйте этот список при обнаружении новых парков.
+# venue_id берётся из поля event.venue.id на странице любого события парка.
+KNOWN_VENUES: dict[int, str] = {
+    71211:    "Природный парк «Серебряный бор»",
+    101211:   "Парк «Радуга»",
+    124211:   "Парк «Ходынское поле»",
+    130211:   "Музей-заповедник «Останкино и Кусково»",
+    197211:   "Музей-заповедник «Кузьминки-Люблино»",
+    201211:   "Парк культуры и отдыха «Сокольники»",
+    265211:   "Парк культуры и отдыха «Бабушкинский»",
+    12185211: "Парк имени Шкулева",
+    12226211: "Парк по Борисовским прудам",
+    12227211: "Зона отдыха «Борисовские пруды»",
+    12228211: "Зона отдыха «Покровский берег»",
+    14635211: "Бирюлевский дендропарк",
+}
+
 
 def _get(url: str, **kwargs) -> requests.Response:
     resp = _session.get(url, timeout=12, **kwargs)
@@ -162,9 +180,9 @@ def discover_events(build_id: str, verbose: bool = True) -> dict[int, dict]:
     """
     events: dict[int, dict] = {}
 
-    # Шаг 1: первая страница листинга -> foundationIds
+    # Шаг 1: первая страница листинга → динамические foundationIds
     if verbose:
-        print("  Получаем список парков...", flush=True)
+        print("  Получаем список парков (листинг + известные)...", flush=True)
     listing = fetch_listing_events(build_id)
     foundation_ids: dict[int, str] = {}
     for e in listing:
@@ -172,34 +190,42 @@ def discover_events(build_id: str, verbose: bool = True) -> dict[int, dict]:
         ftitle = _norm(e.get("foundationTitle") or "Неизвестный парк")
         if fid:
             foundation_ids[fid] = ftitle
-        # Добавляем в events уже имеющиеся данные
         eid = e.get("id")
         if eid:
             events[eid] = {
-                "title": e.get("title", ""),
+                "title": _norm(e.get("title", "")),
                 "park": ftitle,
-                "price": e.get("priceFrom", 0),
+                "price": e.get("priceFrom") or 0,
                 "ebs_id": None,
             }
 
-    if verbose:
-        print(f"  Найдено парков: {len(foundation_ids)} "
-              f"({', '.join(foundation_ids.values())})")
+    # Добавляем все известные парки из KNOWN_VENUES
+    for fid, fname in KNOWN_VENUES.items():
+        if fid not in foundation_ids:
+            foundation_ids[fid] = fname
 
-    # Шаг 2: для каждого парка -> BBQ-события
     if verbose:
-        print("  Получаем события парков...", flush=True)
-    for fid, fname in foundation_ids.items():
-        venue_events = fetch_venue_events(build_id, fid)
-        for e in venue_events:
-            eid = e.get("id")
-            if eid and eid not in events:
-                events[eid] = {
-                    "title": _norm(e.get("title", "")),
-                    "park": fname,
-                    "price": e.get("priceFrom") or 0,
-                    "ebs_id": None,
-                }
+        print(f"  Парков к обработке: {len(foundation_ids)}")
+
+    # Шаг 2: для каждого парка → BBQ-события (параллельно)
+    if verbose:
+        print("  Загружаем события парков...", flush=True)
+
+    def _fetch_venue(args):
+        fid, fname = args
+        return fname, fetch_venue_events(build_id, fid)
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        for fname, venue_evts in pool.map(_fetch_venue, foundation_ids.items()):
+            for e in venue_evts:
+                eid = e.get("id")
+                if eid and eid not in events:
+                    events[eid] = {
+                        "title": _norm(e.get("title", "")),
+                        "park": fname,
+                        "price": e.get("priceFrom") or 0,
+                        "ebs_id": None,
+                    }
 
     if verbose:
         print(f"  Всего BBQ событий: {len(events)}")
